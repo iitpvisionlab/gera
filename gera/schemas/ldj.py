@@ -1,10 +1,11 @@
 # encoding: utf-8
 from __future__ import annotations
-from typing import Any, Iterator, Iterable, TypedDict, Literal
+from typing import Any, Iterator, Iterable, TypedDict, Literal, Callable
+from types import CodeType
 import os
 from . import GeraSchema
 from ..report_window import CustomTableView
-from PyQt5 import QtCore, QtWidgets, QtSql
+from PyQt5 import QtCore, QtWidgets, QtSql, QtGui
 from ..dbutils import create_table_statement, batch, SEP
 import json
 import string
@@ -52,7 +53,7 @@ class GeraExecuteAction(GeraActionBase):
     args: list[str]
 
 
-class GeraSQL(GeraActionBase):
+class GeraSQL(TypedDict):
     """
     Add rows to statistics table. After each statement a 'WHERE' clause will
     be added.
@@ -62,7 +63,127 @@ class GeraSQL(GeraActionBase):
     statements: list[str]
 
 
-GeraActions = list[GeraCopyAction | GeraExecuteAction | GeraSQL]
+class GeraRule(TypedDict):
+    op: Literal["==", "<", "<=", ">=", ">", "!="]
+    value: float
+    bg: str  # not required
+    font: str  # not required
+
+
+class GeraFormattingInfo(TypedDict):
+    format: str  # not required
+    align: Literal["left", "right", "center"]  # not required
+    rules: list[GeraRule]
+    bg: str  # not required
+    fg: str  # not required
+    font: str  # not required
+
+
+class GeraFormatting(TypedDict):
+    """
+    Add rows to statistics table. After each statement a 'WHERE' clause will
+    be added.
+    """
+
+    action: Literal["formatting"]
+    column: dict[str, GeraFormattingInfo]
+
+
+GeraActions = list[
+    GeraCopyAction | GeraExecuteAction | GeraSQL | GeraFormatting
+]
+
+
+class FormatDelegate(QtWidgets.QStyledItemDelegate):
+    def __init__(
+        self,
+        parent: QtCore.QObject,
+        align: int,
+        format: str | None,
+        code: CodeType | None,
+        locals: dict[str, Any] | None,
+    ):
+        super().__init__(parent)
+        self._align = align
+        self._format = format
+        self._code = code
+        self._locals = locals
+
+    @staticmethod
+    def _rules_to_code(gfi: GeraFormattingInfo):
+        QColor = QtGui.QColor
+        names = iter(range(10000))
+
+        values: dict[str, tuple[str, Any]] = {}  # a: nm, QColor(...)
+        conditions: list[str] = []
+
+        def put_val(val: str | None, f: Callable[[str], Any]) -> str:
+            if val:
+                if val not in values:
+                    name = f"v{next(names):x}"
+                    values[val] = (name, f(val))
+                else:
+                    name = values[val][0]
+            else:
+                name = "None"
+            return name
+
+        for rule in gfi.get("rules", ()):
+            assert rule["op"] in ("==", "<", "<=", ">=", ">", "!=")
+            var_bg = put_val(rule.get("bg"), QColor)
+            var_fg = put_val(rule.get("fg"), QColor)
+            if (font := rule.get("font")) and font not in values:
+                raise NotImplementedError(f"font `{font}`")
+            condition = (
+                f"if value {rule['op']} {rule['value']}:"
+                f" bg={var_bg}; fg={var_fg}\n"
+            )
+            conditions.append(f"el{condition}" if conditions else condition)
+
+        var_bg = put_val(gfi.get("bg"), QColor)
+        var_fg = put_val(gfi.get("fg"), QColor)
+        conditions.append(
+            f"{'else:' if conditions else ''}bg={var_bg}; fg={var_fg}\n"
+        )
+
+        locals = {name: value for name, value in values.values()}
+        code = compile("".join(conditions), filename="ldj.py", mode="exec")
+        return code, locals
+
+    @classmethod
+    def from_info(cls, parent: QtCore.QObject, gfi: GeraFormattingInfo):
+        match gfi.get("align"):
+            case "center":
+                align = Qt.AlignmentFlag.AlignCenter
+            case "right":
+                align = Qt.AlignmentFlag.AlignRight
+            case _:
+                align = Qt.AlignmentFlag.AlignLeft
+        align |= Qt.AlignmentFlag.AlignVCenter
+
+        code, locals = cls._rules_to_code(gfi)
+
+        return cls(parent, align, gfi.get("format"), code, locals)
+
+    def initStyleOption(self, option: QtWidgets.QStyleOptionViewItem, index):
+        super().initStyleOption(option, index)
+        option.displayAlignment = self._align
+        value = index.data(Qt.ItemDataRole.EditRole)
+        if self._format:
+            try:
+                option.text = self._format % value
+            except TypeError:  # likely got Null, or any non float value
+                pass
+
+        if self._code:
+            try:
+                exec(self._code, locals=self._locals, globals={"value": value})
+            except TypeError:  # likely got Null, or any non float value
+                pass
+            if (bg := self._locals.pop("bg", None)) is not None:
+                option.backgroundBrush = bg
+            if (fg := self._locals.pop("fg", None)) is not None:
+                option.palette.setColor(QtGui.QPalette.ColorRole.Text, fg)
 
 
 class LDJSchema(GeraSchema):
@@ -95,15 +216,14 @@ class LDJSchema(GeraSchema):
     def _db_statistics(
         self, db: QtSql.QSqlDatabase, filter: str
     ) -> dict[str, str]:
-        filter_sql = f" WHERE {filter}" if filter else " "
-        ret: dict[str, str] = {}
-
         for command in self._gera_info or ():
             if command["action"] == "sql":
                 statements = command["statements"]
                 break
         else:
             return {}
+        ret: dict[str, str] = {}
+        filter_sql = f" WHERE {filter}" if filter else " "
 
         for statement in statements:
             statement += filter_sql
@@ -122,12 +242,9 @@ class LDJSchema(GeraSchema):
                     print(f"sql error `{error.text()}` in `{statement}`")
         return ret
 
-    def _gera_info_to_actions(
-        self,
-        info: GeraActions,
-        view: CustomTableView,
-    ) -> list[QtWidgets.QAction]:
-        ret: list[QtWidgets.QAction] = []
+    def _gera_info_to_actions(self, info: GeraActions, view: CustomTableView):
+        actions: list[QtWidgets.QAction] = []
+        formatting: dict[str, FormatDelegate] | None = None
         for command in info:
             match command["action"]:
                 case "copy":
@@ -135,7 +252,7 @@ class LDJSchema(GeraSchema):
                     triggered = lambda *_, text=text: self._on_copy_action(
                         view, text
                     )
-                    ret.append(
+                    actions.append(
                         QtWidgets.QAction(
                             f"Copy {command['name']}",
                             view,
@@ -147,16 +264,28 @@ class LDJSchema(GeraSchema):
                     triggered = lambda *_, args=args: self._on_execute_action(
                         view, args
                     )
-                    ret.append(
+                    actions.append(
                         QtWidgets.QAction(
                             f"Execute {command['name']}",
                             view,
                             triggered=triggered,
                         )
                     )
+                case "sql":
+                    pass
+                case "formatting":
+                    formatting = self._process_formatting(view, command)
             if command is info[0]:
                 view.activated.connect(triggered)
-        return ret
+        return actions, formatting
+
+    def _process_formatting(
+        self, parent: QtCore.QObject, command: GeraFormatting
+    ):
+        return {
+            col: FormatDelegate.from_info(parent, x)
+            for col, x in command["column"].items()
+        }
 
     def _cur_row_as_dict(self, view: CustomTableView) -> None | dict[str, Any]:
         model = view.model()
@@ -279,4 +408,16 @@ class LDJSchema(GeraSchema):
 
     def on_view_ready(self, view: CustomTableView):
         if self._gera_info:
-            view.addActions(self._gera_info_to_actions(self._gera_info, view))
+            actions, formatting = self._gera_info_to_actions(
+                self._gera_info, view
+            )
+            view.addActions(actions)
+
+            if formatting:
+                model = view.model()
+                col_idx = {
+                    model.headerData(c, Qt.Orientation.Horizontal): c
+                    for c in range(model.columnCount())
+                }
+                for col_name, delegate in formatting.items():
+                    view.setItemDelegateForColumn(col_idx[col_name], delegate)
