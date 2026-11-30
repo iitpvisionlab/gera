@@ -3,6 +3,7 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 from .mdi_area import MdiArea
 from .utils import get_icon
 from .schemas import iter_schemas, load_schema_cls
+from . import __version__
 
 Qt = QtCore.Qt
 
@@ -15,7 +16,7 @@ class MainWindow(QtWidgets.QMainWindow):
             QtCore.QFileInfo(f"{__file__}/../resources").absoluteFilePath(),
         )
         super().__init__(
-            windowTitle="GERA - General ERror Analyzer",
+            windowTitle=f"GERA {__version__} - General ERror Analyzer",
             windowIcon=get_icon("gera"),
         )
         self._setup_ui()
